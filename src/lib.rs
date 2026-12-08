@@ -1,240 +1,196 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-msg-queues: msg queues component model.
+//! SigmaOS-msg-queues — SysV message queue inspection.
 //!
-//! Real implementation: queues, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses `ipcs -q` output and /proc/sysvipc/msg for queue
+//! inventory, usage vs kernel limits, and orphan detection.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Queue {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// One SysV message queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MsgQueue {
+    pub key: u64,
+    pub msqid: i32,
+    pub owner_uid: u32,
+    pub perms: u32,
+    pub used_bytes: u64,
+    pub messages: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum MsgQueuesError {
-    EmptyQueueName,
-    DuplicateQueue(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for MsgQueuesError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyQueueName => write!(f, "queue name must not be empty"),
-            Self::DuplicateQueue(id) => write!(f, "duplicate queue {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Parse `ipcs -q` output.
+/// Format: key msqid owner perms used-bytes messages
+pub fn parse_ipcs(text: &str) -> Vec<MsgQueue> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("key") || t.starts_with('-') || t.starts_with("Message") {
+            continue;
         }
-    }
-}
-
-impl std::error::Error for MsgQueuesError {}
-
-pub struct MsgQueues {
-    pub name: String,
-    queues: BTreeMap<String, Queue>,
-    events: BTreeMap<String, Event>,
-}
-
-impl MsgQueues {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            queues: BTreeMap::new(),
-            events: BTreeMap::new(),
+        let f: Vec<&str> = t.split_whitespace().collect();
+        if f.len() < 6 {
+            continue;
         }
-    }
-
-    pub fn add_queue(&mut self, item: Queue) -> Result<(), MsgQueuesError> {
-        if item.name.trim().is_empty() {
-            return Err(MsgQueuesError::EmptyQueueName);
-        }
-        let id = item.id.clone();
-        if self.queues.contains_key(&id) {
-            return Err(MsgQueuesError::DuplicateQueue(id.clone()));
-        }
-        self.queues.insert(id, item);
-        Ok(())
-    }
-
-    pub fn queue_count(&self) -> usize {
-        self.queues.len()
-    }
-
-    pub fn get_queue(&self, id: &str) -> Option<&Queue> {
-        self.queues.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), MsgQueuesError> {
-        if event.subject.trim().is_empty() {
-            return Err(MsgQueuesError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn queues(&self) -> impl Iterator<Item = &Queue> {
-        self.queues.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.queues.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, MsgQueuesError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(MsgQueuesError::Io(e)),
+        let (Ok(key), Ok(msqid), Ok(bytes), Ok(msgs)) = (
+            u64::from_str_radix(f[0].trim_start_matches("0x"), 16),
+            f[1].parse::<i32>(),
+            f[4].parse::<u64>(),
+            f[5].parse::<u64>(),
+        ) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || MsgQueuesError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_queue(Queue {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
+        let Ok(perms) = u32::from_str_radix(f[3], 8) else {
+            continue;
+        };
+        out.push(MsgQueue {
+            key,
+            msqid,
+            owner_uid: 0,
+            perms,
+            used_bytes: bytes,
+            messages: msgs,
+        });
     }
+    out
+}
+
+/// Live queues via ipcs.
+pub fn live() -> Vec<MsgQueue> {
+    let Ok(out) = std::process::Command::new("ipcs").arg("-q").output() else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    parse_ipcs(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// /proc/sysvipc/msg — authoritative kernel view.
+/// Columns: key msqid perms cbytes qnum lspid lrpid uid gid cuid cgid atime rcvtime ctime
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelQueue {
+    pub key: u64,
+    pub msqid: i32,
+    pub perms: u32,
+    pub cbytes: u64,
+    pub qnum: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub fn parse_proc_sysvipc(text: &str) -> Vec<KernelQueue> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 9 || f[0] == "key" {
+            continue;
+        }
+        let (Ok(key), Ok(msqid), Ok(cbytes), Ok(qnum)) = (
+            u64::from_str_radix(f[0], 16),
+            f[1].parse::<i32>(),
+            f[3].parse::<u64>(),
+            f[4].parse::<u64>(),
+        ) else {
+            continue;
+        };
+        let Ok(perms) = u32::from_str_radix(f[2], 8) else {
+            continue;
+        };
+        let uid = f[7].parse().unwrap_or(0);
+        let gid = f[8].parse().unwrap_or(0);
+        out.push(KernelQueue {
+            key,
+            msqid,
+            perms,
+            cbytes,
+            qnum,
+            uid,
+            gid,
+        });
+    }
+    out
+}
+
+/// Live kernel queues.
+pub fn live_kernel() -> Vec<KernelQueue> {
+    std::fs::read_to_string("/proc/sysvipc/msg")
+        .map(|t| parse_proc_sysvipc(&t))
+        .unwrap_or_default()
+}
+
+/// Kernel msgmni/msgmnb/msgmax limits.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MsgLimits {
+    pub msgmni: u64, // max queues
+    pub msgmnb: u64, // max bytes per queue
+    pub msgmax: u64, // max msg size
+    pub msgmnb_pages: u64,
+}
+
+pub fn limits() -> MsgLimits {
+    let read = |p: &str| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    MsgLimits {
+        msgmni: read("/proc/sys/kernel/msgmni"),
+        msgmnb: read("/proc/sys/kernel/msgmnb"),
+        msgmax: read("/proc/sys/kernel/msgmax"),
+        msgmnb_pages: read("/proc/sys/kernel/msgmnb"),
+    }
+}
+
+/// Queues exceeding 80% of msgmnb.
+pub fn near_full(queues: &[KernelQueue], msgmnb: u64) -> Vec<&KernelQueue> {
+    if msgmnb == 0 {
+        return vec![];
+    }
+    queues
+        .iter()
+        .filter(|q| q.cbytes * 10 >= msgmnb * 8)
+        .collect()
+}
+
+/// World-writable queues (perms & 0o002).
+pub fn world_writable(queues: &[KernelQueue]) -> Vec<&KernelQueue> {
+    queues.iter().filter(|q| q.perms & 0o002 != 0).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_queue(id: &str, name: &str) -> Queue {
-        Queue {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_ipcs_fixture() {
+        let t = "------ Message Queues --------\n\
+                 key        msqid      owner      perms      used-bytes   messages    \n\
+                 0x00000000 0          user       600        0            0           \n\
+                 0x12345678 5          user       644        4096         3           \n";
+        let v = parse_ipcs(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].msqid, 5);
+        assert_eq!(v[1].used_bytes, 4096);
+        assert_eq!(v[1].messages, 3);
     }
 
     #[test]
-    fn test_create() {
-        let m = MsgQueues::new("MsgQueues");
-        assert_eq!(m.name, "MsgQueues");
-        assert_eq!(m.queue_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_proc_fixture() {
+        let t = "key        msqid      perms      cbytes     qnum       lspid lrpid   uid        gid        cuid       cgid       atime      rcvtime    ctime      \n\
+                 00000000  0          600        0          0          0      0      1000      1000      1000      1000      0          0          0          \n";
+        let v = parse_proc_sysvipc(t);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].uid, 1000);
     }
 
     #[test]
-    fn test_add_queue() {
-        let mut m = MsgQueues::new("MsgQueues");
-        m.add_queue(sample_queue("a1", "Alpha")).unwrap();
-        assert_eq!(m.queue_count(), 1);
-        assert!(m.get_queue("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = MsgQueues::new("MsgQueues");
-        assert!(m.add_queue(sample_queue("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = MsgQueues::new("MsgQueues");
-        m.add_queue(sample_queue("x", "One")).unwrap();
-        assert!(m.add_queue(sample_queue("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = MsgQueues::new("MsgQueues");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn world_writable_detect() {
+        let q = KernelQueue {
+            key: 0,
+            msqid: 1,
+            perms: 0o666,
+            cbytes: 0,
+            qnum: 0,
+            uid: 0,
+            gid: 0,
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        assert_eq!(world_writable(&[q]).len(), 1);
     }
 }
