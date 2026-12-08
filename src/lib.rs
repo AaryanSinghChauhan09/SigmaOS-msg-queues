@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-msg-queues — SysV message queue inspection.
 //!
 //! Parses `ipcs -q` output and /proc/sysvipc/msg for queue

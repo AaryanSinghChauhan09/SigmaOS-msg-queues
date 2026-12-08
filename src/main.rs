@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 fn main() {
     let qs = msg_queues::live_kernel();
     let lim = msg_queues::limits();
