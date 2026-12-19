@@ -1,6 +1,6 @@
 ---
 name: sigmaos-msg-queues-maintenance
-description: Maintain SigmaOS-msg-queues (system): msg queues component
+description: "Maintain SigmaOS-msg-queues (system): msg queues component"
 ---
 
 # SigmaOS-msg-queues Maintenance & Parity Skill
