@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** msg queues component
+- **Description:** SysV message queue inspection
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-msg-queues` · Version `0.1.0` · Kind `kernel_subsystem` · Category `Kernel`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
