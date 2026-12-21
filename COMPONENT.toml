@@ -7,7 +7,7 @@ description = "SysV message queue inspection"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-msg-queues"]
 depends_on = []
 
 [maturity]
