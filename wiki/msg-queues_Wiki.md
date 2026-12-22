@@ -4,7 +4,7 @@ msg queues component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-msg-queues`
 - **Maturity:** Implemented
 - **Language:** rust
 
