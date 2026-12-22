@@ -1,6 +1,6 @@
 # SigmaOS-msg-queues
 
-- **Description:** msg queues component
+- **Description:** SysV message queue inspection
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~223 non-empty LOC
 - **Tests:** `tests/` present
